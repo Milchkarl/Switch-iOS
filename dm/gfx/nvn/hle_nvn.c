@@ -321,7 +321,7 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
         }
     }
     if (!o->mem && (o->flags & 0x200)) { uint8_t *vr = vpool_reserve(o); if (vr) o->mem = vr; }   // a virtual pool's own address range until its first mapping decides (see MapVirtual)
-    else if (o->mem) { mtl_pool_add(o->mem, o->size); nvn_dirty_add_range(o->mem, o->size); }
+    else if (o->mem) { mtl_pool_add_flags(o->mem, o->size, o->flags); nvn_dirty_add_range(o->mem, o->size); }
     if (o->mem && !(o->flags & 0x200)) dm_device_share(share_mem, o->size, 1);   // the GPU maps the storage: the host refuses to unmap it until Finalize, as Horizon does (hle_svc.c)
     if (!o->mem && !(o->flags & 0x200)) LOG("[RED] MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
     if (getenv("DM_NVN_VLOG")) { LOG("[nvn] MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, (unsigned long long)o->size, o->flags); void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); }
@@ -2319,7 +2319,10 @@ NVN(nvnWindowBuilderGetPresentInterval, int, const NVNwindowBuilder *b) { return
 static int window_active(const win_t *o) { return o->nactive > 0 && o->nactive < o->ntex ? o->nactive : o->ntex; }
 NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     const win_builder_t *s = (const win_builder_t *)b; win_t *o = (win_t *)w;
-    memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->dev = s->dev; o->ntex = s->ntex; o->interval = s->interval; o->nactive = s->nactive;
+    memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->ntex = s->ntex; o->interval = s->interval; o->nactive = s->nactive;
+    // The SDK passes the device's current flip to NvWsiWindowCreate. Later changes to the device leave that window's transform alone.
+    const dev_t_ *dev = (const dev_t_ *)s->dev;
+    o->origin_ll = dev ? dev->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT : -1;
     o->offscreen = dm_native_window_offscreen(s->native);
     memcpy(o->tex, s->tex, sizeof o->tex);
     LOG("[nvn] WindowInitialize %sswap chain %d textures (%d active), interval %d, first %dx%d format %#x", o->offscreen ? "off-screen " : "", o->ntex, window_active(o), o->interval,
@@ -3512,9 +3515,10 @@ static void fstep_tick(const win_t *o, int c) {
     seen_focus = f_at; seen_settle = s_at;
     static uint64_t screen_since = 1;
     if (settled) screen_since = o->presents;
-    int fixed = dm_fps_state ? (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED) : 0;
-    if (dm_fps_variable) {
-        int movie = __atomic_load_n((uint32_t *)(dm_fps_state + 4), __ATOMIC_RELAXED);
+    uint8_t *state = dm_fps_state;
+    int fixed = state ? (int)__atomic_load_n((uint32_t *)(state + 0x24), __ATOMIC_RELAXED) : 0;
+    if (state && dm_fps_variable) {
+        int movie = __atomic_load_n((uint32_t *)(state + 4), __ATOMIC_RELAXED);
         static double remainder;
         int elapsed = c == 60 && !fixed && !movie && !dm_detclock_enabled();
         int was = atomic_load(&g_variable_due) != 0;
@@ -3523,8 +3527,8 @@ static void fstep_tick(const win_t *o, int c) {
         if (elapsed) {
             int step;
             float ratio = nvn_fstep_elapsed(span, settled || !was, &remainder, &step);
-            __atomic_store_n((uint32_t *)(dm_fps_state + 0x20), (uint32_t)(step * kv), __ATOMIC_RELAXED);
-            nvn_fstep_publish(dm_fps_state, ratio, (uint32_t)step);
+            __atomic_store_n((uint32_t *)(state + 0x20), (uint32_t)(step * kv), __ATOMIC_RELAXED);
+            nvn_fstep_publish(state, ratio, (uint32_t)step);
             atomic_store(&g_fs_k, kv);
             if (atomic_exchange(&g_fs_fine, 0)) mtl_set_fstep_fine(0);
             const uint64_t period = 1000000000ull / 60;
@@ -3534,7 +3538,7 @@ static void fstep_tick(const win_t *o, int c) {
             uint64_t slip = was && !settled && timer_slip < period ? timer_slip : 0;
             atomic_store(&g_variable_due, st + period - slip);
             if (frame_rec()) {
-                uint64_t bits = __atomic_load_n((uint64_t *)(dm_fps_state + 0x18), __ATOMIC_RELAXED);
+                uint64_t bits = __atomic_load_n((uint64_t *)(state + 0x18), __ATOMIC_RELAXED);
                 double seconds;
                 memcpy(&seconds, &bits, sizeof seconds);
                 trow(g_frame, "@game_seconds", seconds);   // accumulated by the guest when it consumes a step
@@ -3544,7 +3548,7 @@ static void fstep_tick(const win_t *o, int c) {
         }
         if (was) {
             settled = 0;
-            nvn_fstep_publish(dm_fps_state, 0, 0);
+            nvn_fstep_publish(state, 0, 0);
             atomic_store(&g_variable_due, 0);
             g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; g_fscr = (nvn_fstep_screen){0};
             prev = t0 = span = raw = fixed_sum = drain_n = drain_cut = drain_before = 0;
@@ -3591,7 +3595,7 @@ static void fstep_tick(const win_t *o, int c) {
     g_fs.gpu_to = gto;
     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow ? FSTEP_SLOW_FAST : gslow);
     nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, o->presents);
-    if (dm_fps_state) __atomic_store_n((uint32_t *)(dm_fps_state + 0x20), (uint32_t)n, __ATOMIC_RELAXED);
+    if (state) __atomic_store_n((uint32_t *)(state + 0x20), (uint32_t)n, __ATOMIC_RELAXED);
     atomic_store(&g_fs_k, g_fs.k);
     int fine = g_fs.fine && c == 30 && !fps_high(), fine0 = atomic_exchange(&g_fs_fine, fine);   // only a 30 fps cap's link runs slower than the vsyncs
     if (fine != fine0) mtl_set_fstep_fine(fine);
@@ -3628,10 +3632,10 @@ static void fstep_tick(const win_t *o, int c) {
     }
     else if (probe0 == 2 && !g_fs.probe && g_fs.failed != failed0 && nlog < 40)
         LOG("[nvn] frame step: the run at hold %d after the probe lasted under %.0f s, counted as a failed probe (CPU %d%% on performance cores)%s", k0, FSTEP_HOLD_MAX / 60, g_fs_pshare, ++nlog == 40 ? "; further changes only counted below" : "");
-    if (!dm_fps_state) {   // 120 fps: no game clock to read; the frames at each hold say how much of the time it held 120
+    if (!state) {   // 120 fps: no game clock to read; the frames at each hold say how much of the time it held 120
         if (o->presents % 1800 == 0) { LOG("[nvn] 120 fps: held 1 / 2 ticks %llu / %llu frames, %llu late, %llu up / %llu down (%llu probes, %llu failed trials), %llu stalls; standing-frame drains taken out of %llu frames (%.1f ticks)", (unsigned long long)held[1], (unsigned long long)held[2], (unsigned long long)g_fs.late, (unsigned long long)g_fs.ups, (unsigned long long)g_fs.downs, (unsigned long long)g_fs.probes, (unsigned long long)g_fs.failed, (unsigned long long)g_fs.stalls, (unsigned long long)drain_n, drain_cut / v); memset(held, 0, sizeof held); drain_n = drain_cut = 0; }
     } else if (o->presents % 1800 == 0) {   // game time against real time (1.000 = normal speed; lower when a device cannot hold 20 fps or after long stalls)
-        uint64_t vs = __atomic_load_n((uint64_t *)(dm_fps_state + 0x30), __ATOMIC_RELAXED) + fixed_sum, t = now_ns();   // the units stepped: vsyncs, or ticks with t120
+        uint64_t vs = __atomic_load_n((uint64_t *)(state + 0x30), __ATOMIC_RELAXED) + fixed_sum, t = now_ns();   // the units stepped: vsyncs, or ticks with t120
         const double ups = t120 ? 120.0 : 60.0;
         char fn[96] = ""; if (kmax == 2 * kv && kmin == 2 * kv) snprintf(fn, sizeof fn, ", now %s (switched to the next vsync %llu× so far)", g_fs.fine ? "at the next vsync" : "on the 30 Hz link", (unsigned long long)g_fs.fines);
         if (t0 && t120) LOG("[nvn] frame step: game time %.2f s in %.2f s (%.3f of real time); held 2 / 3 / 4 / 6 ticks of 1/120 s %llu / %llu / %llu / %llu frames, %llu late, %llu ticks paid back, %.0f dropped, %llu up / %llu down (%llu probes, %llu failed trials), %llu stalls; standing-frame drains taken out of %llu frames (%.1f ticks); cap %d fps, hold at most %d ticks of 1/120 s: %s%s",
@@ -3699,8 +3703,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         presented = 1;
         const tex_t *t = CTX(o->tex[idx]); int lc[4]; const int *crop = present_crop(o->crop, (int)t->d.width, (int)t->d.height, lc);
         queue_t *queue = (queue_t *)q;
-        const dev_t_ *dev = (const dev_t_ *)(o->dev ? o->dev : queue->dev);
-        int origin_ll = dev && dev->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+        int origin_ll = o->origin_ll;
+        if (origin_ll < 0) {
+            const dev_t_ *dev = (const dev_t_ *)queue->dev;
+            origin_ll = dev && dev->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+        }
         uint64_t new_tk = nvn_queue_present(queue, t, present_period(o) / 1e9, crop, origin_ll);
         uint64_t drop[3] = {0}; int nd = 0;
         int acq_next = acq_next_on(), used_ref = 0;
